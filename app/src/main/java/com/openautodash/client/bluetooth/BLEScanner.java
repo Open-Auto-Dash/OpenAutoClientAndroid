@@ -315,8 +315,9 @@ public class BLEScanner {
     }
 
     // Methods for sending different types of messages
-    public void sendLocationPin(double latitude, double longitude, String label) {
-        String message = String.format("PIN:%f,%f,%s", latitude, longitude, label);
+    public void sendLocationPin(double latitude, double longitude, String label, String placeId) {
+        String message = String.format("PIN:%f,%f,%s,%s", latitude, longitude, label, placeId);
+        Log.d(TAG, "sendLocationPin: " + message);
         sendMessage(message);
     }
 
