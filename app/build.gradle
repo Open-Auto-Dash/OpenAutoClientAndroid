@@ -57,4 +57,6 @@ dependencies {
     implementation platform("com.google.firebase:firebase-bom:29.0.4")
     implementation "com.google.firebase:firebase-firestore"
     implementation "com.github.bumptech.glide:glide:4.14.2"
+    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+    implementation 'com.google.zxing:core:3.5.3'
 }

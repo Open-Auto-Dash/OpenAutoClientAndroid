@@ -1,6 +1,9 @@
 package com.openautodash.client;
 
+import android.Manifest;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
 import androidx.navigation.NavController;
 import androidx.navigation.fragment.NavHostFragment;
 
@@ -10,11 +13,14 @@ import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 import android.widget.Toast;
+
+import androidx.annotation.NonNull;
 
 import com.google.android.libraries.places.api.Places;
 import com.google.android.libraries.places.api.model.AutocompletePrediction;
@@ -40,6 +46,7 @@ import java.util.regex.Pattern;
 
 public class MainActivity extends AppCompatActivity {
     private static final String TAG = "MainActivity";
+    private static final int REQ_RUNTIME_PERMS = 4101;
 
     public NavController navController;
     private PlacesClient placesClient;
@@ -66,9 +73,46 @@ public class MainActivity extends AppCompatActivity {
             Log.d(TAG, "onCreate: Location String :" + location);
             navController.navigate(MainFragmentDirections.actionMainFragmentToMapsFragment().setLocationUri(location));
         }
-        startScanningService();
+        if (hasRequiredRuntimePermissions()) {
+            startScanningService();
+        } else {
+            requestRequiredRuntimePermissions();
+        }
 
         handleShareIntent(getIntent());
+    }
+
+    private boolean hasRequiredRuntimePermissions() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return true;
+        }
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestRequiredRuntimePermissions() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ActivityCompat.requestPermissions(this,
+                    new String[]{
+                            Manifest.permission.BLUETOOTH_ADVERTISE,
+                            Manifest.permission.BLUETOOTH_CONNECT
+                    },
+                    REQ_RUNTIME_PERMS);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_RUNTIME_PERMS) return;
+
+        if (hasRequiredRuntimePermissions()) {
+            Log.d(TAG, "Nearby permissions granted; starting foreground service");
+            startScanningService();
+        } else {
+            Log.e(TAG, "Missing required Nearby permissions; BLE advertiser cannot start");
+            Toast.makeText(this, "Nearby devices permission required for BLE connection", Toast.LENGTH_LONG).show();
+        }
     }
 
     @Override

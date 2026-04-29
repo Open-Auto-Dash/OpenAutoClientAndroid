@@ -1,6 +1,7 @@
 package com.openautodash.client.ui.main;
 
 import androidx.lifecycle.ViewModelProvider;
+import androidx.activity.result.ActivityResultLauncher;
 
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -22,9 +23,13 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.ImageView;
 
 import com.google.android.material.bottomsheet.BottomSheetBehavior;
+import com.journeyapps.barcodescanner.ScanContract;
+import com.journeyapps.barcodescanner.ScanOptions;
 import com.openautodash.client.R;
+import com.openautodash.client.services.ForegroundService;
 
 public class MainFragment extends Fragment {
     private static final String TAG = "MainFragment";
@@ -34,6 +39,7 @@ public class MainFragment extends Fragment {
     private Button buttonRoutines;
     private Button buttonLocation;
     private Button buttonOBDData;
+    private ImageView settingsIcon;
 
     private TextView testText;
 
@@ -41,6 +47,19 @@ public class MainFragment extends Fragment {
 
 
     private MainViewModel mViewModel;
+
+    private final ActivityResultLauncher<ScanOptions> qrScanner = registerForActivityResult(new ScanContract(), result -> {
+        if (result.getContents() != null && getContext() != null) {
+            Intent intent = new Intent(getContext(), ForegroundService.class);
+            intent.setAction("PAIR_QR");
+            intent.putExtra("qrPayload", result.getContents());
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                requireContext().startForegroundService(intent);
+            } else {
+                requireContext().startService(intent);
+            }
+        }
+    });
 
 
     public static MainFragment newInstance() {
@@ -65,6 +84,7 @@ public class MainFragment extends Fragment {
         buttonRoutines = view.findViewById(R.id.b_main_routines);
         buttonLocation = view.findViewById(R.id.b_main_location);
         buttonOBDData = view.findViewById(R.id.b_main_obd);
+        settingsIcon = view.findViewById(R.id.iv_main_settings);
 
         testText = view.findViewById(R.id.tv_main_test);
 
@@ -138,6 +158,14 @@ public class MainFragment extends Fragment {
             public void onClick(View v) {
 
             }
+        });
+
+        settingsIcon.setOnClickListener(v -> {
+            ScanOptions options = new ScanOptions();
+            options.setPrompt("Scan the OpenAutoDash pairing QR");
+            options.setBeepEnabled(false);
+            options.setOrientationLocked(false);
+            qrScanner.launch(options);
         });
     }
 
