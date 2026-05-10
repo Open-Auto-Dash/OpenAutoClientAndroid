@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.UUID;
@@ -41,7 +42,7 @@ public final class CryptoUtils {
     }
 
     public static byte[] hkdf(byte[] ikm, String salt, String info, int len) throws Exception {
-        byte[] saltBytes = salt == null ? new byte[32] : salt.getBytes(StandardCharsets.UTF_8);
+        byte[] saltBytes = salt == null ? new byte[32] : sha256(salt.getBytes(StandardCharsets.UTF_8));
         Mac hmac = Mac.getInstance("HmacSHA256");
         hmac.init(new SecretKeySpec(saltBytes, "HmacSHA256"));
         byte[] prk = hmac.doFinal(ikm);
@@ -62,6 +63,16 @@ public final class CryptoUtils {
             counter++;
         }
         return okm;
+    }
+
+    public static byte[] sha256(byte[] input) throws Exception {
+        return MessageDigest.getInstance("SHA-256").digest(input);
+    }
+
+    public static String hmacSha256B64(String secretB64, String message) throws Exception {
+        Mac hmac = Mac.getInstance("HmacSHA256");
+        hmac.init(new SecretKeySpec(b64d(secretB64), "HmacSHA256"));
+        return b64(hmac.doFinal(message.getBytes(StandardCharsets.UTF_8)));
     }
 
     public static String randomId() {

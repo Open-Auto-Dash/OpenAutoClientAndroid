@@ -6,6 +6,8 @@ import android.content.SharedPreferences;
 import org.json.JSONObject;
 
 import java.security.KeyPair;
+import java.util.ArrayList;
+import java.util.List;
 
 public class ClientPairingManager {
     private static final String PREFS = "client_pairing";
@@ -64,6 +66,61 @@ public class ClientPairingManager {
             prefs.edit().putString(KEY_PHONE_ID, id).apply();
         }
         return id;
+    }
+
+    public synchronized List<PairedDash> getPairedDashes() {
+        List<PairedDash> dashes = new ArrayList<>();
+        String saved = prefs.getString(KEY_DASH, null);
+        if (saved == null) return dashes;
+        try {
+            JSONObject dash = new JSONObject(saved);
+            dashes.add(new PairedDash(
+                    dash.optString("dashId"),
+                    dash.optString("dashName", "OpenAutoDash"),
+                    dash.optLong("pairedAt", 0)
+            ));
+        } catch (Exception ignored) {}
+        return dashes;
+    }
+
+    public synchronized void deletePairedDash(String dashId) {
+        String saved = prefs.getString(KEY_DASH, null);
+        if (saved == null) return;
+        try {
+            JSONObject dash = new JSONObject(saved);
+            if (dashId == null || dashId.equals(dash.optString("dashId"))) {
+                prefs.edit().remove(KEY_DASH).apply();
+            }
+        } catch (Exception ignored) {
+            prefs.edit().remove(KEY_DASH).apply();
+        }
+    }
+
+    public synchronized String createAuthResponse(String challenge) {
+        if (challenge == null || challenge.isEmpty()) return null;
+        String saved = prefs.getString(KEY_DASH, null);
+        if (saved == null) return null;
+        try {
+            JSONObject dash = new JSONObject(saved);
+            String rootSecret = dash.optString("rootSecret");
+            if (rootSecret.isEmpty()) return null;
+            String mac = CryptoUtils.hmacSha256B64(rootSecret, "AUTH:" + challenge);
+            return "AUTH_RESPONSE:" + getPhoneId() + "," + mac;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    public static class PairedDash {
+        public final String dashId;
+        public final String dashName;
+        public final long pairedAt;
+
+        public PairedDash(String dashId, String dashName, long pairedAt) {
+            this.dashId = dashId;
+            this.dashName = dashName;
+            this.pairedAt = pairedAt;
+        }
     }
 
     public static class PairingResult {

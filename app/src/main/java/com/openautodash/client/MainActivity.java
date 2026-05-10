@@ -79,7 +79,9 @@ public class MainActivity extends AppCompatActivity {
             requestRequiredRuntimePermissions();
         }
 
-        handleShareIntent(getIntent());
+        if (savedInstanceState == null) {
+            handleShareIntent(getIntent());
+        }
     }
 
     private boolean hasRequiredRuntimePermissions() {
@@ -133,6 +135,7 @@ public class MainActivity extends AppCompatActivity {
                 String sharedText = intent.getStringExtra(Intent.EXTRA_TEXT);
                 Log.d(TAG, "handleShareIntent: RAW SHARED TEXT RECEIVED:\n" + sharedText);
                 if (sharedText != null) {
+                    setIntent(new Intent(this, MainActivity.class));
                     processSharedText(sharedText);
                 }
             }

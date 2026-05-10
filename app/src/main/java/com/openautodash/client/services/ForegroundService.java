@@ -11,7 +11,6 @@ import android.content.IntentFilter;
 import android.os.IBinder;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.core.app.NotificationCompat;
@@ -25,10 +24,13 @@ import com.openautodash.client.R;
 import com.openautodash.client.bluetooth.BLEPeripheralAdvertiser;
 import com.openautodash.client.pairing.ClientPairingManager;
 
+import java.util.Locale;
+
 public class ForegroundService extends Service implements BLEPeripheralAdvertiser.MessageHandler {
     private static final String TAG = "ForeGroundService";
-    private static final long DEBUG_EPOCH_MS = SystemClock.elapsedRealtime();
-
+    public static final String ACTION_REQUEST_STATUS = "REQUEST_STATUS";
+    public static final String STATUS_PREFS = "client_status";
+    public static final String KEY_LAST_STATUS = "last_status";
     // Use the exact ID from your App.java
     private static final int NOTIFICATION_ID = 42069;
 
@@ -36,13 +38,16 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
     private ClientPairingManager pairingManager;
     private String pendingPairHello;
     private String pendingPinMessage;
+    private String pendingPinId;
+    private int pendingPinAttempts;
+    private boolean authenticated;
     private final Handler bleHandler = new Handler(Looper.getMainLooper());
+    private static final int MAX_PIN_SEND_ATTEMPTS = 8;
 
     private final Runnable ensureAdvertiserRunning = new Runnable() {
         @Override
         public void run() {
             if (bleAdvertiser != null) {
-                sendStatus(diag("ensureAdvertiserRunning tick"));
                 bleAdvertiser.start();
             }
             bleHandler.postDelayed(this, 5000);
@@ -55,10 +60,10 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
             if (!BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) return;
             int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
             if (state == BluetoothAdapter.STATE_ON) {
-                sendStatus(diag("bluetooth on, starting advertiser"));
+                sendStatus("bluetooth on");
                 if (bleAdvertiser != null) bleAdvertiser.start();
             } else if (state == BluetoothAdapter.STATE_OFF) {
-                sendStatus(diag("bluetooth off, advertiser paused"));
+                sendStatus("bluetooth off");
                 if (bleAdvertiser != null) bleAdvertiser.stop();
             }
         }
@@ -85,8 +90,11 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
             String label = intent.getStringExtra("label");
             String placeId = intent.getStringExtra("placeId");
 
-            pendingPinMessage = String.format("PIN:%f,%f,%s,%s", lat, lng, label, placeId == null ? "" : placeId);
-            flushPendingMessages();
+            String safeLabel = label == null ? "" : label.replace(',', ' ');
+            pendingPinId = Long.toHexString(System.currentTimeMillis());
+            pendingPinAttempts = 0;
+            pendingPinMessage = String.format(Locale.US, "PIN:%f,%f,%s,%s,%s", lat, lng, safeLabel, placeId == null ? "" : placeId, pendingPinId);
+            sendStatus("pin queued");
         }
 
         if ("PAIR_QR".equals(action)) {
@@ -97,11 +105,23 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
                     pendingPairHello = result.phoneHelloJson;
                     sendStatus("pairing hello queued");
                     flushPendingMessages();
-                    Log.d(TAG, "Pairing hello sent for dash: " + result.dashName);
+                    Log.d(TAG, "Pairing hello queued for dash: " + result.dashName);
                 } else {
                     Log.e(TAG, "Pairing failed: " + result.error);
                 }
             }
+        }
+
+        if ("PAIRING_DELETED".equals(action)) {
+            authenticated = false;
+            if (bleAdvertiser != null && bleAdvertiser.isConnected()) {
+                bleAdvertiser.sendMessage("AUTH_LOGOUT:");
+            }
+            sendStatus("pairing deleted");
+        }
+
+        if (ACTION_REQUEST_STATUS.equals(action)) {
+            requestAuthCheck();
         }
 
         // 2. Build Notification
@@ -139,19 +159,55 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
         if (pendingPairHello != null) {
             String encoded = android.util.Base64.encodeToString(pendingPairHello.getBytes(), android.util.Base64.NO_WRAP);
             bleAdvertiser.sendMessage("CMD:PAIR_HELLO," + encoded);
-            sendStatus("pairing hello sent");
+            sendStatus("pairing hello sending");
             pendingPairHello = null;
         }
         if (pendingPinMessage != null) {
-            bleAdvertiser.sendMessage(pendingPinMessage);
-            sendStatus("pin sent");
-            pendingPinMessage = null;
+            pendingPinAttempts++;
+            boolean started = bleAdvertiser.sendMessage(pendingPinMessage);
+            sendStatus(started ? "pin sent, waiting for dash" : "pin send failed");
+            if (pendingPinAttempts < MAX_PIN_SEND_ATTEMPTS) {
+                bleHandler.postDelayed(this::flushPendingMessages, 1000);
+            } else {
+                sendStatus("pin not acknowledged");
+                pendingPinMessage = null;
+                pendingPinId = null;
+                pendingPinAttempts = 0;
+            }
         }
     }
 
     @Override
     public void onMessageReceived(String message) {
         if (message == null) return;
+        if (message.startsWith("AUTH_CHALLENGE:")) {
+            String challenge = message.substring("AUTH_CHALLENGE:".length());
+            String response = pairingManager != null ? pairingManager.createAuthResponse(challenge) : null;
+            if (response != null && bleAdvertiser != null && bleAdvertiser.isConnected()) {
+                bleAdvertiser.sendMessage(response);
+                sendStatus("auth response sent");
+            } else {
+                authenticated = false;
+                sendStatus("not paired");
+            }
+            return;
+        }
+        if (message.startsWith("AUTH_RESULT:")) {
+            authenticated = "AUTH_RESULT:OK".equals(message);
+            sendStatus(authenticated ? "Authenticated" : "Not authenticated");
+            return;
+        }
+        if (message.startsWith("ACK:PIN")) {
+            String[] parts = message.split(",", 2);
+            String ackId = parts.length > 1 ? parts[1] : "";
+            if (pendingPinId == null || pendingPinId.equals(ackId)) {
+                pendingPinMessage = null;
+                pendingPinId = null;
+                pendingPinAttempts = 0;
+                sendStatus("pin delivered");
+            }
+            return;
+        }
         if (message.startsWith("TELEMETRY:")) {
             // Placeholder for future telemetry request handling.
             Log.d(TAG, "Telemetry message received: " + message);
@@ -160,23 +216,45 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
 
     @Override
     public void onConnectionChanged(boolean connected) {
-        sendStatus(diag(connected ? "ble connected" : "ble disconnected"));
-        if (connected) flushPendingMessages();
+        if (!connected) authenticated = false;
+        sendStatus(connected ? "ble connected" : "ble disconnected");
+        if (connected) bleHandler.postDelayed(this::flushPendingMessages, 750);
     }
 
     @Override
     public void onDebugStatus(String status) {
-        sendStatus(diag(status));
-    }
-
-    private String diag(String msg) {
-        return "[diag t+" + (SystemClock.elapsedRealtime() - DEBUG_EPOCH_MS) + "ms] " + msg;
+        Log.d(TAG, status);
     }
 
     private void sendStatus(String data) {
+        getSharedPreferences(STATUS_PREFS, MODE_PRIVATE)
+                .edit()
+                .putString(KEY_LAST_STATUS, data)
+                .apply();
         Intent intent = new Intent("MyServiceData");
         intent.putExtra("data", data);
         LocalBroadcastManager.getInstance(this).sendBroadcast(intent);
+    }
+
+    private String getCurrentStatus() {
+        if (bleAdvertiser == null) return "ble starting";
+        if (authenticated) return "Authenticated";
+        return bleAdvertiser.isConnected() ? "ble connected" : "ble disconnected";
+    }
+
+    private void requestAuthCheck() {
+        if (bleAdvertiser == null) {
+            sendStatus("ble starting");
+            return;
+        }
+        if (!bleAdvertiser.isConnected()) {
+            authenticated = false;
+            sendStatus("ble disconnected");
+            return;
+        }
+        authenticated = false;
+        boolean started = bleAdvertiser.sendMessage("AUTH_CHECK_REQUEST:");
+        sendStatus(started ? "Checking authentication..." : getCurrentStatus());
     }
 
     @Override

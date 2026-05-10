@@ -18,13 +18,14 @@ import android.bluetooth.le.BluetoothLeAdvertiser;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.os.ParcelUuid;
-import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.core.app.ActivityCompat;
 
+import java.util.ArrayDeque;
 import java.util.HashSet;
 import java.util.Locale;
+import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
 
@@ -47,10 +48,13 @@ public class BLEPeripheralAdvertiser {
     private BluetoothLeAdvertiser advertiser;
     private BluetoothGattServer gattServer;
     private BluetoothGattCharacteristic characteristic;
+    private BluetoothGattDescriptor clientConfigDescriptor;
     private boolean advertising;
     private final Set<BluetoothDevice> connectedDevices = new HashSet<>();
+    private final Set<BluetoothDevice> subscribedDevices = new HashSet<>();
+    private final Queue<String> notificationQueue = new ArrayDeque<>();
+    private boolean notificationInFlight;
     private static final int CHUNK_DATA_SIZE = 140;
-    private static final long DEBUG_EPOCH_MS = SystemClock.elapsedRealtime();
 
     public BLEPeripheralAdvertiser(Context context, MessageHandler handler) {
         this.context = context;
@@ -60,35 +64,35 @@ public class BLEPeripheralAdvertiser {
     @SuppressLint("MissingPermission")
     public void start() {
         if (advertising) {
-            emitStatus(dbg("start skipped: already advertising"));
+            Log.d(TAG, "BLE advertiser already running");
             return;
         }
         bluetoothManager = (BluetoothManager) context.getSystemService(Context.BLUETOOTH_SERVICE);
         if (bluetoothManager == null) {
-            emitStatus(dbg("ble advertiser failed: bt manager null"));
+            emitStatus("BLE advertiser failed: Bluetooth manager unavailable");
             return;
         }
         bluetoothAdapter = bluetoothManager.getAdapter();
         if (bluetoothAdapter == null) {
-            emitStatus(dbg("ble advertiser failed: bt adapter null"));
+            emitStatus("BLE advertiser failed: Bluetooth adapter unavailable");
             return;
         }
         if (!bluetoothAdapter.isEnabled()) {
-            emitStatus(dbg("ble advertiser waiting: bluetooth disabled"));
+            emitStatus("BLE advertiser waiting: Bluetooth disabled");
             return;
         }
         advertiser = bluetoothAdapter.getBluetoothLeAdvertiser();
         if (!hasBlePermissions()) {
-            emitStatus(dbg("ble advertiser failed: missing permissions"));
+            emitStatus("BLE advertiser failed: missing permissions");
             return;
         }
         if (advertiser == null) {
-            emitStatus(dbg("ble advertiser failed: advertiser null"));
+            emitStatus("BLE advertiser failed: advertiser unavailable");
             return;
         }
 
         bluetoothAdapter.setName("OpenAutoClient");
-        emitStatus(dbg("ble advertiser configuring gatt"));
+        Log.d(TAG, "Configuring BLE GATT server");
         setupGattServer();
 
         AdvertiseSettings settings = new AdvertiseSettings.Builder()
@@ -101,7 +105,7 @@ public class BLEPeripheralAdvertiser {
                 .addServiceUuid(new ParcelUuid(SERVICE_UUID))
                 .build();
         advertiser.startAdvertising(settings, data, advertiseCallback);
-        emitStatus(dbg("ble advertiser start requested"));
+        Log.d(TAG, "BLE advertiser start requested");
     }
 
     @SuppressLint("MissingPermission")
@@ -109,33 +113,38 @@ public class BLEPeripheralAdvertiser {
         if (advertiser != null && advertising) advertiser.stopAdvertising(advertiseCallback);
         if (gattServer != null) gattServer.close();
         connectedDevices.clear();
+        subscribedDevices.clear();
+        notificationQueue.clear();
+        notificationInFlight = false;
         advertising = false;
         advertiser = null;
         gattServer = null;
         characteristic = null;
-        emitStatus(dbg("ble advertiser stopped"));
+        clientConfigDescriptor = null;
+        emitStatus("BLE advertiser stopped");
         if (messageHandler != null) messageHandler.onConnectionChanged(false);
     }
 
     @SuppressLint("MissingPermission")
-    public void sendMessage(String message) {
-        if (gattServer == null || characteristic == null || connectedDevices.isEmpty()) return;
-        if (message == null) return;
+    public boolean sendMessage(String message) {
+        if (gattServer == null || characteristic == null || connectedDevices.isEmpty()) return false;
+        if (message == null) return false;
         if (message.length() <= CHUNK_DATA_SIZE) {
-            notifyAllDevices(message);
-            return;
+            return notifyAllDevices(message);
         }
 
         String chunkId = Long.toHexString(System.currentTimeMillis()).toLowerCase(Locale.US);
         int total = (message.length() + CHUNK_DATA_SIZE - 1) / CHUNK_DATA_SIZE;
-        emitStatus("ble message chunking id=" + chunkId + " parts=" + total);
+        Log.d(TAG, "BLE message chunking id=" + chunkId + " parts=" + total);
+        boolean started = false;
         for (int i = 0; i < total; i++) {
             int start = i * CHUNK_DATA_SIZE;
             int end = Math.min(message.length(), start + CHUNK_DATA_SIZE);
             String part = message.substring(start, end);
             String framed = "CHUNK:" + chunkId + ":" + (i + 1) + ":" + total + ":" + part;
-            notifyAllDevices(framed);
+            started |= notifyAllDevices(framed);
         }
+        return started;
     }
 
     public boolean isConnected() {
@@ -146,13 +155,13 @@ public class BLEPeripheralAdvertiser {
         @Override public void onStartSuccess(AdvertiseSettings settingsInEffect) {
             advertising = true;
             Log.d(TAG, "Client BLE advertising started");
-            emitStatus(dbg("ble advertiser started"));
+            emitStatus("BLE advertiser started");
         }
 
         @Override public void onStartFailure(int errorCode) {
             advertising = false;
             Log.e(TAG, "Client BLE advertising failed: " + errorCode);
-            emitStatus(dbg("ble advertiser failed code=" + errorCode));
+            emitStatus("BLE advertiser failed: " + errorCode);
         }
     };
 
@@ -166,7 +175,7 @@ public class BLEPeripheralAdvertiser {
         }
         gattServer = bluetoothManager.openGattServer(context, gattServerCallback);
         if (gattServer == null) {
-            emitStatus(dbg("ble advertiser failed: gatt server null"));
+            emitStatus("BLE advertiser failed: GATT server unavailable");
             return;
         }
 
@@ -176,35 +185,97 @@ public class BLEPeripheralAdvertiser {
                 BluetoothGattCharacteristic.PROPERTY_READ | BluetoothGattCharacteristic.PROPERTY_WRITE | BluetoothGattCharacteristic.PROPERTY_NOTIFY,
                 BluetoothGattCharacteristic.PERMISSION_READ | BluetoothGattCharacteristic.PERMISSION_WRITE
         );
-        characteristic.addDescriptor(new BluetoothGattDescriptor(
+        clientConfigDescriptor = new BluetoothGattDescriptor(
                 CLIENT_CHARACTERISTIC_CONFIG,
                 BluetoothGattDescriptor.PERMISSION_READ | BluetoothGattDescriptor.PERMISSION_WRITE
-        ));
+        );
+        characteristic.addDescriptor(clientConfigDescriptor);
         service.addCharacteristic(characteristic);
         gattServer.addService(service);
-        emitStatus(dbg("ble advertiser gatt service added"));
+        Log.d(TAG, "BLE advertiser GATT service added");
     }
 
     private final BluetoothGattServerCallback gattServerCallback = new BluetoothGattServerCallback() {
         @Override
         public void onConnectionStateChange(BluetoothDevice device, int status, int newState) {
-            emitStatus(dbg("gatt state change addr=" + device.getAddress() + " status=" + status + " newState=" + newState));
+            Log.d(TAG, "GATT state change addr=" + device.getAddress() + " status=" + status + " newState=" + newState);
             if (status != BluetoothGatt.GATT_SUCCESS) return;
             if (newState == BluetoothGatt.STATE_CONNECTED) connectedDevices.add(device);
-            if (newState == BluetoothGatt.STATE_DISCONNECTED) connectedDevices.remove(device);
-            emitStatus(dbg(newState == BluetoothGatt.STATE_CONNECTED ? "ble central connected" : "ble central disconnected"));
-            if (messageHandler != null) messageHandler.onConnectionChanged(!connectedDevices.isEmpty());
+            if (newState == BluetoothGatt.STATE_DISCONNECTED) {
+                connectedDevices.remove(device);
+                subscribedDevices.remove(device);
+                notificationQueue.clear();
+                notificationInFlight = false;
+                emitStatus("BLE central disconnected");
+                if (messageHandler != null) messageHandler.onConnectionChanged(!connectedDevices.isEmpty());
+                return;
+            }
+            emitStatus("BLE central connected");
+            if (messageHandler != null) messageHandler.onConnectionChanged(true);
         }
 
         @SuppressLint("MissingPermission")
         @Override
         public void onCharacteristicWriteRequest(BluetoothDevice device, int requestId, BluetoothGattCharacteristic characteristic,
-                                                 boolean preparedWrite, boolean responseNeeded, int offset, byte[] value) {
+                                                  boolean preparedWrite, boolean responseNeeded, int offset, byte[] value) {
+            Log.d(TAG, "Characteristic write request responseNeeded=" + responseNeeded
+                    + " offset=" + offset
+                    + " value=" + (value == null ? "null" : new String(value)));
             if (responseNeeded && gattServer != null) {
                 gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value);
             }
             if (messageHandler != null && value != null) {
                 messageHandler.onMessageReceived(new String(value));
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        @Override
+        public void onDescriptorReadRequest(BluetoothDevice device, int requestId, int offset, BluetoothGattDescriptor descriptor) {
+            Log.d(TAG, "Descriptor read request uuid=" + descriptor.getUuid() + " offset=" + offset);
+            if (gattServer == null) return;
+            if (CLIENT_CHARACTERISTIC_CONFIG.equals(descriptor.getUuid())) {
+                byte[] value = descriptor.getValue();
+                if (value == null) value = BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE;
+                gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value);
+            } else {
+                gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, offset, null);
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        @Override
+        public void onDescriptorWriteRequest(BluetoothDevice device, int requestId, BluetoothGattDescriptor descriptor,
+                                              boolean preparedWrite, boolean responseNeeded, int offset, byte[] value) {
+            Log.d(TAG, "Descriptor write request uuid=" + descriptor.getUuid()
+                    + " responseNeeded=" + responseNeeded
+                    + " offset=" + offset
+                    + " valueLength=" + (value == null ? 0 : value.length));
+            if (CLIENT_CHARACTERISTIC_CONFIG.equals(descriptor.getUuid())) {
+                descriptor.setValue(value);
+                if (responseNeeded && gattServer != null) {
+                    gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value);
+                }
+                if (BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE.length == (value == null ? 0 : value.length)
+                        && value[0] == BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE[0]
+                        && value[1] == BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE[1]) {
+                    subscribedDevices.add(device);
+                    emitStatus("BLE central subscribed");
+                } else {
+                    subscribedDevices.remove(device);
+                    emitStatus("BLE central unsubscribed");
+                }
+            } else if (responseNeeded && gattServer != null) {
+                gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, offset, value);
+            }
+        }
+
+        @Override
+        public void onNotificationSent(BluetoothDevice device, int status) {
+            Log.d(TAG, "Notification sent addr=" + device.getAddress() + " status=" + status);
+            synchronized (BLEPeripheralAdvertiser.this) {
+                notificationInFlight = false;
+                drainNotificationQueueLocked();
             }
         }
     };
@@ -222,15 +293,34 @@ public class BLEPeripheralAdvertiser {
         }
     }
 
-    private String dbg(String msg) {
-        return "[diag t+" + (SystemClock.elapsedRealtime() - DEBUG_EPOCH_MS) + "ms] " + msg;
+    @SuppressLint("MissingPermission")
+    private synchronized boolean notifyAllDevices(String payload) {
+        Set<BluetoothDevice> targets = subscribedDevices.isEmpty() ? connectedDevices : subscribedDevices;
+        if (targets.isEmpty()) return false;
+        notificationQueue.add(payload);
+        drainNotificationQueueLocked();
+        return true;
     }
 
     @SuppressLint("MissingPermission")
-    private void notifyAllDevices(String payload) {
+    private void drainNotificationQueueLocked() {
+        if (notificationInFlight || gattServer == null || characteristic == null || notificationQueue.isEmpty()) return;
+        Set<BluetoothDevice> targets = subscribedDevices.isEmpty() ? connectedDevices : subscribedDevices;
+        if (targets.isEmpty()) return;
+
+        String payload = notificationQueue.poll();
         characteristic.setValue(payload.getBytes());
-        for (BluetoothDevice device : new HashSet<>(connectedDevices)) {
-            gattServer.notifyCharacteristicChanged(device, characteristic, false);
+        boolean started = false;
+        for (BluetoothDevice device : new HashSet<>(targets)) {
+            started |= gattServer.notifyCharacteristicChanged(device, characteristic, false);
+        }
+        notificationInFlight = started;
+        Log.d(TAG, "notify payloadType=" + payload.split(":", 2)[0]
+                + " targets=" + targets.size()
+                + " started=" + started
+                + " queued=" + notificationQueue.size());
+        if (!started) {
+            drainNotificationQueueLocked();
         }
     }
 }

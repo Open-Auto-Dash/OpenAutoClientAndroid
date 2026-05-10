@@ -2,6 +2,7 @@ package com.openautodash.client.ui.main;
 
 import androidx.lifecycle.ViewModelProvider;
 import androidx.activity.result.ActivityResultLauncher;
+import androidx.appcompat.app.AlertDialog;
 
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -23,13 +24,18 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-import android.widget.ImageView;
+import android.widget.ImageButton;
 
 import com.google.android.material.bottomsheet.BottomSheetBehavior;
 import com.journeyapps.barcodescanner.ScanContract;
 import com.journeyapps.barcodescanner.ScanOptions;
 import com.openautodash.client.R;
+import com.openautodash.client.pairing.ClientPairingManager;
 import com.openautodash.client.services.ForegroundService;
+
+import java.text.DateFormat;
+import java.util.Date;
+import java.util.List;
 
 public class MainFragment extends Fragment {
     private static final String TAG = "MainFragment";
@@ -39,7 +45,8 @@ public class MainFragment extends Fragment {
     private Button buttonRoutines;
     private Button buttonLocation;
     private Button buttonOBDData;
-    private ImageView settingsIcon;
+    private ImageButton settingsIcon;
+    private ClientPairingManager pairingManager;
 
     private TextView testText;
 
@@ -70,6 +77,7 @@ public class MainFragment extends Fragment {
     public void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         mViewModel = new ViewModelProvider(this).get(MainViewModel.class);
+        pairingManager = new ClientPairingManager(requireContext());
         // TODO: Use the ViewModel
     }
 
@@ -84,9 +92,12 @@ public class MainFragment extends Fragment {
         buttonRoutines = view.findViewById(R.id.b_main_routines);
         buttonLocation = view.findViewById(R.id.b_main_location);
         buttonOBDData = view.findViewById(R.id.b_main_obd);
-        settingsIcon = view.findViewById(R.id.iv_main_settings);
+        settingsIcon = requireActivity().findViewById(R.id.ib_settings);
 
         testText = view.findViewById(R.id.tv_main_test);
+        testText.setText(requireContext()
+                .getSharedPreferences(ForegroundService.STATUS_PREFS, Context.MODE_PRIVATE)
+                .getString(ForegroundService.KEY_LAST_STATUS, "Checking connection..."));
 
 //        LinearLayout bottomSheet = view.findViewById(R.id.bottom_sheet_container);
 //        bottomSheetBehavior = BottomSheetBehavior.from(bottomSheet);
@@ -106,6 +117,7 @@ public class MainFragment extends Fragment {
 
 
         LocalBroadcastManager.getInstance(getContext()).registerReceiver(receiver, new IntentFilter("MyServiceData"));
+        requestCurrentServiceStatus();
 
         setClickListeners(view);
         return view;
@@ -160,18 +172,114 @@ public class MainFragment extends Fragment {
             }
         });
 
-        settingsIcon.setOnClickListener(v -> {
-            ScanOptions options = new ScanOptions();
-            options.setPrompt("Scan the OpenAutoDash pairing QR");
-            options.setBeepEnabled(false);
-            options.setOrientationLocked(false);
-            qrScanner.launch(options);
+        if (settingsIcon != null) {
+            settingsIcon.setOnClickListener(v -> showVehicleSettingsDialog());
+        }
+    }
+
+    private void showVehicleSettingsDialog() {
+        if (getContext() == null) return;
+
+        LinearLayout container = new LinearLayout(requireContext());
+        container.setOrientation(LinearLayout.VERTICAL);
+        int padding = (int) (20 * getResources().getDisplayMetrics().density);
+        container.setPadding(padding, padding / 2, padding, 0);
+
+        Button addVehicle = new Button(requireContext());
+        addVehicle.setText("Add New Vehicle");
+        container.addView(addVehicle, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+
+        TextView title = new TextView(requireContext());
+        title.setText("Paired Vehicles");
+        title.setTextSize(16);
+        title.setPadding(0, padding, 0, padding / 2);
+        container.addView(title);
+
+        renderPairedVehicles(container, padding);
+
+        AlertDialog dialog = new AlertDialog.Builder(requireContext())
+                .setTitle("Settings")
+                .setView(container)
+                .setNegativeButton("Close", null)
+                .create();
+
+        addVehicle.setOnClickListener(v -> {
+            dialog.dismiss();
+            launchPairingScanner();
         });
+
+        dialog.show();
+    }
+
+    private void renderPairedVehicles(LinearLayout container, int padding) {
+        List<ClientPairingManager.PairedDash> dashes = pairingManager.getPairedDashes();
+        if (dashes.isEmpty()) {
+            TextView empty = new TextView(requireContext());
+            empty.setText("No paired vehicles");
+            empty.setPadding(0, padding / 2, 0, 0);
+            container.addView(empty);
+            return;
+        }
+
+        for (ClientPairingManager.PairedDash dash : dashes) {
+            LinearLayout row = new LinearLayout(requireContext());
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setPadding(0, padding / 3, 0, padding / 3);
+
+            TextView text = new TextView(requireContext());
+            String pairedAt = dash.pairedAt > 0
+                    ? DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(new Date(dash.pairedAt))
+                    : "Unknown date";
+            text.setText(dash.dashName + "\nPaired " + pairedAt);
+
+            Button delete = new Button(requireContext());
+            delete.setText("Delete");
+            delete.setOnClickListener(v -> {
+                pairingManager.deletePairedDash(dash.dashId);
+                Intent intent = new Intent(requireContext(), ForegroundService.class);
+                intent.setAction("PAIRING_DELETED");
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    requireContext().startForegroundService(intent);
+                } else {
+                    requireContext().startService(intent);
+                }
+                row.setVisibility(View.GONE);
+            });
+
+            row.addView(text, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+            row.addView(delete, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+            ));
+            container.addView(row);
+        }
+    }
+
+    private void launchPairingScanner() {
+        ScanOptions options = new ScanOptions();
+        options.setPrompt("Scan the OpenAutoDash pairing QR");
+        options.setBeepEnabled(false);
+        options.setOrientationLocked(false);
+        qrScanner.launch(options);
+    }
+
+    private void requestCurrentServiceStatus() {
+        Intent intent = new Intent(requireContext(), ForegroundService.class);
+        intent.setAction(ForegroundService.ACTION_REQUEST_STATUS);
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            requireContext().startForegroundService(intent);
+        } else {
+            requireContext().startService(intent);
+        }
     }
 
     @Override
     public void onDestroy() {
         super.onDestroy();
+        if (settingsIcon != null) settingsIcon.setOnClickListener(null);
         LocalBroadcastManager.getInstance(getActivity().getApplicationContext()).unregisterReceiver(receiver);
 
     }
