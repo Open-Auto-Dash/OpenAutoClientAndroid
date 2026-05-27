@@ -37,6 +37,7 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
     public static final String KEY_LAST_STATUS = "last_status";
     // Use the exact ID from your App.java
     private static final int NOTIFICATION_ID = 42069;
+    private static final boolean ROUTE_START_COMMANDS_THROUGH_CLOUD = true;
 
     private BLEPeripheralAdvertiser bleAdvertiser;
     private ClientPairingManager pairingManager;
@@ -49,6 +50,7 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
     private boolean authenticated;
     private boolean bleConnected;
     private Boolean cloudCarOn;
+    private String cloudStatus;
     private final Handler bleHandler = new Handler(Looper.getMainLooper());
     private static final int MAX_PIN_SEND_ATTEMPTS = 8;
 
@@ -68,14 +70,14 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
             if (!BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) return;
             int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
             if (state == BluetoothAdapter.STATE_ON) {
-                sendStatus("bluetooth on");
                 if (bleAdvertiser != null) bleAdvertiser.start();
+                sendConnectionStatus();
             } else if (state == BluetoothAdapter.STATE_OFF) {
                 bleConnected = false;
                 authenticated = false;
-                sendStatus("bluetooth off");
                 updateCloudConnection();
                 if (bleAdvertiser != null) bleAdvertiser.stop();
+                sendConnectionStatus();
             }
         }
     };
@@ -89,12 +91,18 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
         cloudConnectionManager = new CloudConnectionManager(this, new CloudConnectionManager.Listener() {
             @Override
             public void onCloudStatus(String status) {
-                sendStatus(status);
+                cloudStatus = status;
+                sendConnectionStatus();
             }
 
             @Override
             public void onVehiclePowerState(boolean carOn) {
                 cloudCarOn = carOn;
+            }
+
+            @Override
+            public void onTelemetry(String payload) {
+                sendTelemetry(payload);
             }
         });
         registerReceiver(bluetoothStateReceiver, new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
@@ -139,6 +147,7 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
 
         if ("PAIRING_DELETED".equals(action)) {
             authenticated = false;
+            cloudStatus = null;
             if (cloudConnectionManager != null) cloudConnectionManager.stop();
             if (bleAdvertiser != null && bleAdvertiser.isConnected()) {
                 bleAdvertiser.sendMessage("AUTH_LOGOUT:");
@@ -230,8 +239,8 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
         }
         if (message.startsWith("AUTH_RESULT:")) {
             authenticated = "AUTH_RESULT:OK".equals(message);
-            sendStatus(authenticated ? "Authenticated" : "Not authenticated");
             updateCloudConnection();
+            sendConnectionStatus();
             return;
         }
         if (message.startsWith("ACK:PIN")) {
@@ -255,8 +264,8 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
     public void onConnectionChanged(boolean connected) {
         bleConnected = connected;
         if (!connected) authenticated = false;
-        sendStatus(connected ? "ble connected" : "ble disconnected");
         updateCloudConnection();
+        sendConnectionStatus();
         if (connected) bleHandler.postDelayed(this::flushPendingMessages, 750);
     }
 
@@ -283,18 +292,36 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
 
     private String getCurrentStatus() {
         if (bleAdvertiser == null) return "ble starting";
-        if (authenticated) return "Authenticated";
-        return bleAdvertiser.isConnected() ? "ble connected" : "ble disconnected";
+        if (authenticated) return "BLE connected";
+        if (bleConnected || bleAdvertiser.isConnected()) return "BLE connected, authenticating";
+        if (cloudStatus != null && !cloudStatus.trim().isEmpty()) return formatCloudStatus(cloudStatus);
+        return "Disconnected";
+    }
+
+    private void sendConnectionStatus() {
+        sendStatus(getCurrentStatus());
+    }
+
+    private String formatCloudStatus(String status) {
+        if (status == null || status.trim().isEmpty()) return "Disconnected";
+        String trimmed = status.trim();
+        if (trimmed.startsWith("cloud connected")) return "Cloud connected" + trimmed.substring("cloud connected".length());
+        if (trimmed.startsWith("cloud connecting")) return "Cloud connecting";
+        if (trimmed.startsWith("cloud waiting")) return "Cloud waiting for paired vehicle";
+        if (trimmed.startsWith("cloud auth failed")) return "Cloud auth failed";
+        if (trimmed.startsWith("enable Firebase anonymous auth")) return "Cloud auth setup needed";
+        return trimmed;
     }
 
     private void requestAuthCheck() {
         if (bleAdvertiser == null) {
-            sendStatus("ble starting");
+            sendConnectionStatus();
             return;
         }
         if (!bleAdvertiser.isConnected()) {
             authenticated = false;
-            sendStatus("ble disconnected");
+            updateCloudConnection();
+            sendConnectionStatus();
             return;
         }
         authenticated = false;
@@ -303,15 +330,19 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
     }
 
     private void requestTelemetry() {
-        if (bleAdvertiser == null || !bleAdvertiser.isConnected()) return;
-        if (!authenticated) return;
-        bleAdvertiser.sendMessage("TELEMETRY:GET_STATUS");
+        if (bleAdvertiser != null && bleAdvertiser.isConnected() && authenticated) {
+            bleAdvertiser.sendMessage("TELEMETRY:GET_STATUS");
+            return;
+        }
+        if (cloudConnectionManager != null) {
+            cloudConnectionManager.requestTelemetryWindow();
+        }
     }
 
     private void sendVehicleCommand(String command) {
         if (command == null || command.trim().isEmpty()) return;
         String normalized = command.trim().toUpperCase(Locale.US);
-        if (bleAdvertiser != null && bleAdvertiser.isConnected() && authenticated) {
+        if (bleAdvertiser != null && bleAdvertiser.isConnected() && authenticated && !shouldRouteThroughCloud(normalized)) {
             bleAdvertiser.sendMessage("CMD:" + normalized);
             sendStatus("command sent by bluetooth");
             return;
@@ -321,6 +352,13 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
             sendStatus("queueing cloud command");
             cloudCommandSender.sendCommand(normalized, (success, status) -> sendStatus(status));
         }
+    }
+
+    private boolean shouldRouteThroughCloud(String command) {
+        if (!ROUTE_START_COMMANDS_THROUGH_CLOUD) return false;
+        return "REMOTE_START".equals(command)
+                || "POWER_OFF".equals(command)
+                || "POWER_TOGGLE".equals(command);
     }
 
     private void updateCloudConnection() {

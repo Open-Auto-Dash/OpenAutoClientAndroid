@@ -12,6 +12,9 @@ import com.google.firebase.database.FirebaseDatabase;
 import com.google.firebase.database.ValueEventListener;
 import com.openautodash.client.pairing.ClientPairingManager;
 
+import java.util.HashMap;
+import java.util.Map;
+
 public class CloudConnectionManager {
     private static final String TAG = "CloudConnectionManager";
     public static final String DATABASE_URL = "https://open-autodash-default-rtdb.firebaseio.com/";
@@ -19,15 +22,20 @@ public class CloudConnectionManager {
     public interface Listener {
         void onCloudStatus(String status);
         void onVehiclePowerState(boolean carOn);
+        void onTelemetry(String payload);
     }
 
     private final Listener listener;
     private final ClientPairingManager pairingManager;
     private DatabaseReference statusRef;
     private DatabaseReference ackRef;
+    private DatabaseReference telemetryRef;
+    private DatabaseReference telemetryRequestRef;
     private ValueEventListener statusListener;
     private ValueEventListener ackListener;
+    private ValueEventListener telemetryListener;
     private boolean started;
+    private boolean ackInitialSnapshotSeen;
     private String lastAckKey;
 
     public CloudConnectionManager(Context context, Listener listener) {
@@ -64,10 +72,16 @@ public class CloudConnectionManager {
     public void stop() {
         if (statusRef != null && statusListener != null) statusRef.removeEventListener(statusListener);
         if (ackRef != null && ackListener != null) ackRef.removeEventListener(ackListener);
+        if (telemetryRef != null && telemetryListener != null) telemetryRef.removeEventListener(telemetryListener);
         statusRef = null;
         ackRef = null;
+        telemetryRef = null;
+        if (telemetryRequestRef != null) telemetryRequestRef.removeValue();
+        telemetryRequestRef = null;
         statusListener = null;
         ackListener = null;
+        telemetryListener = null;
+        ackInitialSnapshotSeen = false;
         lastAckKey = null;
         started = false;
     }
@@ -88,6 +102,13 @@ public class CloudConnectionManager {
         ackRef = database.getReference("vehicles")
                 .child(vehicleId)
                 .child("commandAcks");
+        telemetryRef = database.getReference("vehicles")
+                .child(vehicleId)
+                .child("telemetry");
+        telemetryRequestRef = database.getReference("vehicles")
+                .child(vehicleId)
+                .child("streamRequests")
+                .child(pairingManager.getPhoneId());
 
         statusListener = new ValueEventListener() {
             @Override
@@ -116,6 +137,15 @@ public class CloudConnectionManager {
         ackListener = new ValueEventListener() {
             @Override
             public void onDataChange(DataSnapshot snapshot) {
+                if (!ackInitialSnapshotSeen) {
+                    ackInitialSnapshotSeen = true;
+                    if (snapshot.exists()) {
+                        snapshot.getRef().removeValue()
+                                .addOnFailureListener(e -> Log.e(TAG, "Stale command ack cleanup failed", e));
+                    }
+                    return;
+                }
+
                 DataSnapshot latest = null;
                 long latestAt = Long.MIN_VALUE;
                 for (DataSnapshot child : snapshot.getChildren()) {
@@ -142,8 +172,45 @@ public class CloudConnectionManager {
             }
         };
 
+        telemetryListener = new ValueEventListener() {
+            @Override
+            public void onDataChange(DataSnapshot snapshot) {
+                if (!snapshot.exists()) return;
+                String payload = telemetrySnapshotToPayload(snapshot);
+                if (!payload.isEmpty()) listener.onTelemetry("TELEMETRY:" + payload);
+            }
+
+            @Override
+            public void onCancelled(DatabaseError error) {
+                Log.e(TAG, "Telemetry listener cancelled: " + error.getMessage());
+            }
+        };
+
         statusRef.addValueEventListener(statusListener);
         ackRef.addValueEventListener(ackListener);
+        telemetryRef.addValueEventListener(telemetryListener);
+    }
+
+    public void requestTelemetryWindow() {
+        if (!started) start();
+        if (telemetryRequestRef == null) return;
+        Map<String, Object> request = new HashMap<>();
+        request.put("expiresAt", System.currentTimeMillis() + 15000);
+        telemetryRequestRef.setValue(request)
+                .addOnFailureListener(e -> Log.e(TAG, "Telemetry request update failed", e));
+    }
+
+    private String telemetrySnapshotToPayload(DataSnapshot snapshot) {
+        StringBuilder builder = new StringBuilder();
+        for (DataSnapshot child : snapshot.getChildren()) {
+            Object value = child.getValue();
+            if (value == null) continue;
+            String key = child.getKey();
+            if (key == null || key.isEmpty()) continue;
+            if (builder.length() > 0) builder.append(',');
+            builder.append(key).append('=').append(value);
+        }
+        return builder.toString();
     }
 
     private long getLongValue(DataSnapshot snapshot) {
