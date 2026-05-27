@@ -50,6 +50,14 @@ public class MainActivity extends AppCompatActivity {
 
     public NavController navController;
     private PlacesClient placesClient;
+    private final Handler telemetryHandler = new Handler(Looper.getMainLooper());
+    private final Runnable telemetryRequestLoop = new Runnable() {
+        @Override
+        public void run() {
+            requestVehicleTelemetry();
+            telemetryHandler.postDelayed(this, 1000);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -122,6 +130,29 @@ public class MainActivity extends AppCompatActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         handleShareIntent(intent);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        telemetryHandler.removeCallbacks(telemetryRequestLoop);
+        telemetryHandler.post(telemetryRequestLoop);
+    }
+
+    @Override
+    protected void onStop() {
+        telemetryHandler.removeCallbacks(telemetryRequestLoop);
+        super.onStop();
+    }
+
+    private void requestVehicleTelemetry() {
+        Intent intent = new Intent(this, ForegroundService.class);
+        intent.setAction(ForegroundService.ACTION_REQUEST_TELEMETRY);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(intent);
+        } else {
+            startService(intent);
+        }
     }
 
     private void handleShareIntent(Intent intent) {

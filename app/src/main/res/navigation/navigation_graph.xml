@@ -13,8 +13,10 @@
         <action
             android:id="@+id/action_mainFragment_to_mapsFragment"
             app:destination="@id/mapsFragment"
-            app:enterAnim="@android:anim/slide_in_left"
-            app:exitAnim="@android:anim/slide_out_right" />
+            app:enterAnim="@anim/slide_in_right"
+            app:exitAnim="@anim/slide_out_left"
+            app:popEnterAnim="@anim/slide_in_left"
+            app:popExitAnim="@anim/slide_out_right" />
         <action
             android:id="@+id/action_mainFragment_to_climateFragment"
             app:destination="@id/climateFragment" />
@@ -28,7 +30,7 @@
             android:name="LocationUri"
             app:argType="string"
             app:nullable="true"
-            android:defaultValue="geo:43.5626795,-80.66848?q=43.5626795,-80.66848" />
+            android:defaultValue="@null" />
     </fragment>
     <fragment
         android:id="@+id/climateFragment"

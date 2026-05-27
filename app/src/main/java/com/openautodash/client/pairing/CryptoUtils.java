@@ -75,6 +75,15 @@ public final class CryptoUtils {
         return b64(hmac.doFinal(message.getBytes(StandardCharsets.UTF_8)));
     }
 
+    public static String hmacSha256Hex(String secretB64, String message) throws Exception {
+        Mac hmac = Mac.getInstance("HmacSHA256");
+        hmac.init(new SecretKeySpec(b64d(secretB64), "HmacSHA256"));
+        byte[] mac = hmac.doFinal(message.getBytes(StandardCharsets.UTF_8));
+        StringBuilder out = new StringBuilder(mac.length * 2);
+        for (byte b : mac) out.append(String.format("%02x", b));
+        return out.toString();
+    }
+
     public static String randomId() {
         return UUID.randomUUID().toString().replace("-", "");
     }

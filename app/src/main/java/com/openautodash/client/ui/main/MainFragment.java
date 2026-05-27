@@ -14,7 +14,6 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.fragment.app.Fragment;
 import androidx.localbroadcastmanager.content.LocalBroadcastManager;
-import androidx.navigation.NavController;
 import androidx.navigation.Navigation;
 
 import android.util.Log;
@@ -26,7 +25,6 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.ImageButton;
 
-import com.google.android.material.bottomsheet.BottomSheetBehavior;
 import com.journeyapps.barcodescanner.ScanContract;
 import com.journeyapps.barcodescanner.ScanOptions;
 import com.openautodash.client.R;
@@ -45,13 +43,14 @@ public class MainFragment extends Fragment {
     private Button buttonRoutines;
     private Button buttonLocation;
     private Button buttonOBDData;
+    private Button buttonLock;
+    private Button buttonIgnition;
     private ImageButton settingsIcon;
     private ClientPairingManager pairingManager;
 
     private TextView testText;
-
-    private BottomSheetBehavior bottomSheetBehavior;
-
+    private TextView speedText;
+    private TextView outsideTempText;
 
     private MainViewModel mViewModel;
 
@@ -76,9 +75,8 @@ public class MainFragment extends Fragment {
     @Override
     public void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        mViewModel = new ViewModelProvider(this).get(MainViewModel.class);
+        mViewModel = new ViewModelProvider(requireActivity()).get(MainViewModel.class);
         pairingManager = new ClientPairingManager(requireContext());
-        // TODO: Use the ViewModel
     }
 
     @Nullable
@@ -92,32 +90,21 @@ public class MainFragment extends Fragment {
         buttonRoutines = view.findViewById(R.id.b_main_routines);
         buttonLocation = view.findViewById(R.id.b_main_location);
         buttonOBDData = view.findViewById(R.id.b_main_obd);
+        buttonLock = view.findViewById(R.id.b_main_lock);
+        buttonIgnition = view.findViewById(R.id.b_main_ignition);
         settingsIcon = requireActivity().findViewById(R.id.ib_settings);
 
         testText = view.findViewById(R.id.tv_main_test);
+        speedText = view.findViewById(R.id.tv_main_speed);
+        outsideTempText = view.findViewById(R.id.tv_main_out_temp);
         testText.setText(requireContext()
                 .getSharedPreferences(ForegroundService.STATUS_PREFS, Context.MODE_PRIVATE)
                 .getString(ForegroundService.KEY_LAST_STATUS, "Checking connection..."));
-
-//        LinearLayout bottomSheet = view.findViewById(R.id.bottom_sheet_container);
-//        bottomSheetBehavior = BottomSheetBehavior.from(bottomSheet);
-//        // Set a drag callback to allow the user to drag the bottom sheet
-//        bottomSheetBehavior.addBottomSheetCallback(new BottomSheetBehavior.BottomSheetCallback() {
-//            @Override
-//            public void onSlide(@NonNull View bottomSheet, float slideOffset) {
-//                // Handle the slide offset
-//            }
-//
-//            @Override
-//            public void onStateChanged(@NonNull View bottomSheet, int newState) {
-//                // Handle the state change
-//            }
-//        });
-
-
+        mViewModel.updateConnectionStatus(testText.getText().toString());
 
         LocalBroadcastManager.getInstance(getContext()).registerReceiver(receiver, new IntentFilter("MyServiceData"));
         requestCurrentServiceStatus();
+        observeViewModel();
 
         setClickListeners(view);
         return view;
@@ -128,12 +115,26 @@ public class MainFragment extends Fragment {
         public void onReceive(Context context, Intent intent) {
             if ("MyServiceData".equals(intent.getAction())) {
                 String data = intent.getStringExtra("data");
-                // Handle the received data
-                Log.d("MainActivity", "Received data: " + data);
-                testText.setText(data);
+                String telemetry = intent.getStringExtra("telemetry");
+                if (data != null) {
+                    Log.d(TAG, "Received status: " + data);
+                    mViewModel.updateConnectionStatus(data);
+                }
+                if (telemetry != null) {
+                    Log.d(TAG, "Received telemetry: " + telemetry);
+                    mViewModel.updateTelemetry(telemetry);
+                }
             }
         }
     };
+
+    private void observeViewModel() {
+        mViewModel.getConnectionStatus().observe(getViewLifecycleOwner(), status -> testText.setText(status));
+        mViewModel.getTelemetry().observe(getViewLifecycleOwner(), telemetry -> {
+            speedText.setText(telemetry.speedDisplay());
+            outsideTempText.setText(telemetry.outsideTempDisplay());
+        });
+    }
 
 
     private void setClickListeners(View view){
@@ -172,8 +173,22 @@ public class MainFragment extends Fragment {
             }
         });
 
+        buttonLock.setOnClickListener(v -> sendVehicleCommand("LOCK"));
+        buttonIgnition.setOnClickListener(v -> sendVehicleCommand("POWER_TOGGLE"));
+
         if (settingsIcon != null) {
             settingsIcon.setOnClickListener(v -> showVehicleSettingsDialog());
+        }
+    }
+
+    private void sendVehicleCommand(String command) {
+        Intent intent = new Intent(requireContext(), ForegroundService.class);
+        intent.setAction(ForegroundService.ACTION_SEND_COMMAND);
+        intent.putExtra("command", command);
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            requireContext().startForegroundService(intent);
+        } else {
+            requireContext().startService(intent);
         }
     }
 
@@ -233,7 +248,11 @@ public class MainFragment extends Fragment {
             String pairedAt = dash.pairedAt > 0
                     ? DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(new Date(dash.pairedAt))
                     : "Unknown date";
-            text.setText(dash.dashName + "\nPaired " + pairedAt);
+            text.setText(dash.dashName
+                    + "\nVehicle ID: " + dash.dashId
+                    + "\nCommand secret: " + dash.rootSecret
+                    + "\nPaired " + pairedAt);
+            text.setTextIsSelectable(true);
 
             Button delete = new Button(requireContext());
             delete.setText("Delete");
@@ -277,10 +296,9 @@ public class MainFragment extends Fragment {
     }
 
     @Override
-    public void onDestroy() {
-        super.onDestroy();
+    public void onDestroyView() {
         if (settingsIcon != null) settingsIcon.setOnClickListener(null);
-        LocalBroadcastManager.getInstance(getActivity().getApplicationContext()).unregisterReceiver(receiver);
-
+        LocalBroadcastManager.getInstance(requireContext()).unregisterReceiver(receiver);
+        super.onDestroyView();
     }
 }

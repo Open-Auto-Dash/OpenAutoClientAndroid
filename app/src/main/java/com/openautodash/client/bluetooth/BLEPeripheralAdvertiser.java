@@ -50,6 +50,7 @@ public class BLEPeripheralAdvertiser {
     private BluetoothGattCharacteristic characteristic;
     private BluetoothGattDescriptor clientConfigDescriptor;
     private boolean advertising;
+    private boolean startRequested;
     private final Set<BluetoothDevice> connectedDevices = new HashSet<>();
     private final Set<BluetoothDevice> subscribedDevices = new HashSet<>();
     private final Queue<String> notificationQueue = new ArrayDeque<>();
@@ -63,7 +64,7 @@ public class BLEPeripheralAdvertiser {
 
     @SuppressLint("MissingPermission")
     public void start() {
-        if (advertising) {
+        if (advertising || startRequested) {
             Log.d(TAG, "BLE advertiser already running");
             return;
         }
@@ -104,6 +105,7 @@ public class BLEPeripheralAdvertiser {
                 .setIncludeDeviceName(false)
                 .addServiceUuid(new ParcelUuid(SERVICE_UUID))
                 .build();
+        startRequested = true;
         advertiser.startAdvertising(settings, data, advertiseCallback);
         Log.d(TAG, "BLE advertiser start requested");
     }
@@ -117,6 +119,7 @@ public class BLEPeripheralAdvertiser {
         notificationQueue.clear();
         notificationInFlight = false;
         advertising = false;
+        startRequested = false;
         advertiser = null;
         gattServer = null;
         characteristic = null;
@@ -153,12 +156,20 @@ public class BLEPeripheralAdvertiser {
 
     private final AdvertiseCallback advertiseCallback = new AdvertiseCallback() {
         @Override public void onStartSuccess(AdvertiseSettings settingsInEffect) {
+            startRequested = false;
             advertising = true;
             Log.d(TAG, "Client BLE advertising started");
             emitStatus("BLE advertiser started");
         }
 
         @Override public void onStartFailure(int errorCode) {
+            startRequested = false;
+            if (errorCode == AdvertiseCallback.ADVERTISE_FAILED_ALREADY_STARTED) {
+                advertising = true;
+                Log.d(TAG, "Client BLE advertising was already started");
+                emitStatus("BLE advertiser started");
+                return;
+            }
             advertising = false;
             Log.e(TAG, "Client BLE advertising failed: " + errorCode);
             emitStatus("BLE advertiser failed: " + errorCode);

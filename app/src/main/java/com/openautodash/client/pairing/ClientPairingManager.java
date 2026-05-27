@@ -59,13 +59,33 @@ public class ClientPairingManager {
         }
     }
 
-    private String getPhoneId() {
+    public String getPhoneId() {
         String id = prefs.getString(KEY_PHONE_ID, null);
         if (id == null) {
             id = CryptoUtils.randomId();
             prefs.edit().putString(KEY_PHONE_ID, id).apply();
         }
         return id;
+    }
+
+    public synchronized String getPairedDashId() {
+        String saved = prefs.getString(KEY_DASH, null);
+        if (saved == null) return null;
+        try {
+            return new JSONObject(saved).optString("dashId", null);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    public synchronized String getRootSecret() {
+        String saved = prefs.getString(KEY_DASH, null);
+        if (saved == null) return null;
+        try {
+            return new JSONObject(saved).optString("rootSecret", null);
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     public synchronized List<PairedDash> getPairedDashes() {
@@ -77,7 +97,8 @@ public class ClientPairingManager {
             dashes.add(new PairedDash(
                     dash.optString("dashId"),
                     dash.optString("dashName", "OpenAutoDash"),
-                    dash.optLong("pairedAt", 0)
+                    dash.optLong("pairedAt", 0),
+                    dash.optString("rootSecret", "")
             ));
         } catch (Exception ignored) {}
         return dashes;
@@ -115,11 +136,13 @@ public class ClientPairingManager {
         public final String dashId;
         public final String dashName;
         public final long pairedAt;
+        public final String rootSecret;
 
-        public PairedDash(String dashId, String dashName, long pairedAt) {
+        public PairedDash(String dashId, String dashName, long pairedAt, String rootSecret) {
             this.dashId = dashId;
             this.dashName = dashName;
             this.pairedAt = pairedAt;
+            this.rootSecret = rootSecret;
         }
     }
 

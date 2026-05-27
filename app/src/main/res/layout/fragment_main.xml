@@ -158,7 +158,7 @@
         android:id="@+id/tv_main_interior_temp"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="19.5"
+        android:text="--"
         app:layout_constraintBottom_toBottomOf="@+id/textView3"
         app:layout_constraintStart_toEndOf="@+id/textView3" />
 
@@ -175,7 +175,7 @@
         android:id="@+id/tv_main_out_temp"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="-8"
+        android:text="--"
         app:layout_constraintBottom_toBottomOf="@+id/textView5"
         app:layout_constraintStart_toEndOf="@+id/textView5" />
 
