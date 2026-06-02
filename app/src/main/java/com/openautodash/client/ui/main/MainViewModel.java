@@ -9,10 +9,15 @@ import java.util.Map;
 
 public class MainViewModel extends ViewModel {
     private final MutableLiveData<String> connectionStatus = new MutableLiveData<>("Checking connection...");
+    private final MutableLiveData<ConnectionState> connectionState = new MutableLiveData<>(ConnectionState.empty());
     private final MutableLiveData<TelemetryState> telemetry = new MutableLiveData<>(TelemetryState.empty());
 
     public LiveData<String> getConnectionStatus() {
         return connectionStatus;
+    }
+
+    public LiveData<ConnectionState> getConnectionState() {
+        return connectionState;
     }
 
     public LiveData<TelemetryState> getTelemetry() {
@@ -21,6 +26,19 @@ public class MainViewModel extends ViewModel {
 
     public void updateConnectionStatus(String status) {
         if (status != null) connectionStatus.setValue(status);
+    }
+
+    public void updateConnectionState(boolean bleConnected, boolean bleAuthenticated,
+                                      boolean cloudKnown, boolean cloudConnected,
+                                      boolean cloudOnline, boolean carOn) {
+        connectionState.setValue(new ConnectionState(
+                bleConnected,
+                bleAuthenticated,
+                cloudKnown,
+                cloudConnected,
+                cloudOnline,
+                carOn
+        ));
     }
 
     public void updateTelemetry(String payload) {
@@ -56,6 +74,30 @@ public class MainViewModel extends ViewModel {
             return value == null || value.isEmpty() ? Double.NaN : Double.parseDouble(value);
         } catch (Exception ignored) {
             return Double.NaN;
+        }
+    }
+
+    public static class ConnectionState {
+        public final boolean bleConnected;
+        public final boolean bleAuthenticated;
+        public final boolean cloudKnown;
+        public final boolean cloudConnected;
+        public final boolean cloudOnline;
+        public final boolean carOn;
+
+        ConnectionState(boolean bleConnected, boolean bleAuthenticated,
+                        boolean cloudKnown, boolean cloudConnected,
+                        boolean cloudOnline, boolean carOn) {
+            this.bleConnected = bleConnected;
+            this.bleAuthenticated = bleAuthenticated;
+            this.cloudKnown = cloudKnown;
+            this.cloudConnected = cloudConnected;
+            this.cloudOnline = cloudOnline;
+            this.carOn = carOn;
+        }
+
+        static ConnectionState empty() {
+            return new ConnectionState(false, false, false, false, false, false);
         }
     }
 

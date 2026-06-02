@@ -35,6 +35,12 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
     public static final String ACTION_SEND_COMMAND = "SEND_COMMAND";
     public static final String STATUS_PREFS = "client_status";
     public static final String KEY_LAST_STATUS = "last_status";
+    public static final String KEY_BLE_CONNECTED = "ble_connected";
+    public static final String KEY_BLE_AUTHENTICATED = "ble_authenticated";
+    public static final String KEY_CLOUD_KNOWN = "cloud_known";
+    public static final String KEY_CLOUD_CONNECTED = "cloud_connected";
+    public static final String KEY_CLOUD_ONLINE = "cloud_online";
+    public static final String KEY_CAR_ON = "car_on";
     // Use the exact ID from your App.java
     private static final int NOTIFICATION_ID = 42069;
     private static final boolean ROUTE_START_COMMANDS_THROUGH_CLOUD = true;
@@ -49,10 +55,25 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
     private int pendingPinAttempts;
     private boolean authenticated;
     private boolean bleConnected;
+    private boolean cloudStateKnown;
+    private boolean cloudTelemetryTimeoutPending;
+    private boolean cloudStreamTimedOut;
     private Boolean cloudCarOn;
     private String cloudStatus;
     private final Handler bleHandler = new Handler(Looper.getMainLooper());
     private static final int MAX_PIN_SEND_ATTEMPTS = 8;
+    private static final long CLOUD_STREAM_TIMEOUT_MS = 5000;
+
+    private final Runnable cloudTelemetryTimeout = new Runnable() {
+        @Override
+        public void run() {
+            cloudTelemetryTimeoutPending = false;
+            cloudStreamTimedOut = true;
+            cloudStateKnown = true;
+            cloudStatus = "cloud connected: ESP32 offline";
+            sendConnectionStatus();
+        }
+    };
 
     private final Runnable ensureAdvertiserRunning = new Runnable() {
         @Override
@@ -91,17 +112,45 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
         cloudConnectionManager = new CloudConnectionManager(this, new CloudConnectionManager.Listener() {
             @Override
             public void onCloudStatus(String status) {
-                cloudStatus = status;
+                if (status != null && status.trim().toLowerCase(Locale.US).startsWith("cloud ")) {
+                    String normalizedStatus = status.trim().toLowerCase(Locale.US);
+                    if (cloudStreamTimedOut && normalizedStatus.contains("esp32 online")) {
+                        cloudStatus = "cloud connected: ESP32 offline";
+                    } else {
+                        cloudStatus = status;
+                    }
+                    if (status.trim().toLowerCase(Locale.US).startsWith("cloud connected:")) {
+                        cloudStateKnown = true;
+                    }
+                }
+                sendConnectionStatus();
+            }
+
+            @Override
+            public void onCloudSignalReceived() {
+                cloudStreamTimedOut = false;
+                cloudStateKnown = true;
+                bleHandler.removeCallbacks(cloudTelemetryTimeout);
+                cloudTelemetryTimeoutPending = false;
+                if (cloudStatus == null || cloudStatus.trim().isEmpty()
+                        || cloudStatus.trim().toLowerCase(Locale.US).contains("esp32 offline")) {
+                    cloudStatus = "cloud connected: ESP32 online";
+                }
                 sendConnectionStatus();
             }
 
             @Override
             public void onVehiclePowerState(boolean carOn) {
                 cloudCarOn = carOn;
+                sendConnectionStatus();
             }
 
             @Override
             public void onTelemetry(String payload) {
+                cloudStreamTimedOut = false;
+                cloudStateKnown = true;
+                bleHandler.removeCallbacks(cloudTelemetryTimeout);
+                cloudTelemetryTimeoutPending = false;
                 sendTelemetry(payload);
             }
         });
@@ -147,6 +196,7 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
 
         if ("PAIRING_DELETED".equals(action)) {
             authenticated = false;
+            cloudStateKnown = false;
             cloudStatus = null;
             if (cloudConnectionManager != null) cloudConnectionManager.stop();
             if (bleAdvertiser != null && bleAdvertiser.isConnected()) {
@@ -157,6 +207,8 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
         }
 
         if (ACTION_REQUEST_STATUS.equals(action)) {
+            cloudStateKnown = false;
+            sendConnectionStatus();
             requestAuthCheck();
         }
 
@@ -278,15 +330,23 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
         getSharedPreferences(STATUS_PREFS, MODE_PRIVATE)
                 .edit()
                 .putString(KEY_LAST_STATUS, data)
+                .putBoolean(KEY_BLE_CONNECTED, bleConnected)
+                .putBoolean(KEY_BLE_AUTHENTICATED, authenticated)
+                .putBoolean(KEY_CLOUD_KNOWN, cloudStateKnown)
+                .putBoolean(KEY_CLOUD_CONNECTED, isCloudConnected())
+                .putBoolean(KEY_CLOUD_ONLINE, isCloudOnline())
+                .putBoolean(KEY_CAR_ON, Boolean.TRUE.equals(cloudCarOn))
                 .apply();
         Intent intent = new Intent("MyServiceData");
         intent.putExtra("data", data);
+        putConnectionStateExtras(intent);
         LocalBroadcastManager.getInstance(this).sendBroadcast(intent);
     }
 
     private void sendTelemetry(String payload) {
         Intent intent = new Intent("MyServiceData");
         intent.putExtra("telemetry", payload);
+        putConnectionStateExtras(intent);
         LocalBroadcastManager.getInstance(this).sendBroadcast(intent);
     }
 
@@ -313,6 +373,23 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
         return trimmed;
     }
 
+    private boolean isCloudConnected() {
+        return cloudStatus != null && cloudStatus.trim().toLowerCase(Locale.US).startsWith("cloud connected");
+    }
+
+    private boolean isCloudOnline() {
+        return cloudStatus != null && cloudStatus.trim().toLowerCase(Locale.US).contains("esp32 online");
+    }
+
+    private void putConnectionStateExtras(Intent intent) {
+        intent.putExtra(KEY_BLE_CONNECTED, bleConnected);
+        intent.putExtra(KEY_BLE_AUTHENTICATED, authenticated);
+        intent.putExtra(KEY_CLOUD_KNOWN, cloudStateKnown);
+        intent.putExtra(KEY_CLOUD_CONNECTED, isCloudConnected());
+        intent.putExtra(KEY_CLOUD_ONLINE, isCloudOnline());
+        intent.putExtra(KEY_CAR_ON, Boolean.TRUE.equals(cloudCarOn));
+    }
+
     private void requestAuthCheck() {
         if (bleAdvertiser == null) {
             sendConnectionStatus();
@@ -336,6 +413,10 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
         }
         if (cloudConnectionManager != null) {
             cloudConnectionManager.requestTelemetryWindow();
+            if (!cloudTelemetryTimeoutPending) {
+                cloudTelemetryTimeoutPending = true;
+                bleHandler.postDelayed(cloudTelemetryTimeout, CLOUD_STREAM_TIMEOUT_MS);
+            }
         }
     }
 
@@ -363,16 +444,11 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
 
     private void updateCloudConnection() {
         if (cloudConnectionManager == null) return;
-        if (bleConnected && authenticated) {
-            cloudConnectionManager.stop();
-            return;
-        }
         cloudConnectionManager.start();
     }
 
     private void restartCloudConnectionIfNeeded() {
         if (cloudConnectionManager == null) return;
-        if (bleConnected && authenticated) return;
         cloudConnectionManager.stop();
         cloudConnectionManager.start();
     }
@@ -384,6 +460,7 @@ public class ForegroundService extends Service implements BLEPeripheralAdvertise
     public void onDestroy() {
         super.onDestroy();
         bleHandler.removeCallbacks(ensureAdvertiserRunning);
+        bleHandler.removeCallbacks(cloudTelemetryTimeout);
         try {
             unregisterReceiver(bluetoothStateReceiver);
         } catch (Exception ignored) {}

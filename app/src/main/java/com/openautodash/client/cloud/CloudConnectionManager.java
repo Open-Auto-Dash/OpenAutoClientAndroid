@@ -1,6 +1,8 @@
 package com.openautodash.client.cloud;
 
 import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 
 import com.google.firebase.auth.FirebaseAuth;
@@ -18,9 +20,12 @@ import java.util.Map;
 public class CloudConnectionManager {
     private static final String TAG = "CloudConnectionManager";
     public static final String DATABASE_URL = "https://open-autodash-default-rtdb.firebaseio.com/";
+    private static final long ESP32_HEARTBEAT_TIMEOUT_MS = 180_000;
+    private static final long STALE_CHECK_INTERVAL_MS = 15_000;
 
     public interface Listener {
         void onCloudStatus(String status);
+        void onCloudSignalReceived();
         void onVehiclePowerState(boolean carOn);
         void onTelemetry(String payload);
     }
@@ -37,6 +42,17 @@ public class CloudConnectionManager {
     private boolean started;
     private boolean ackInitialSnapshotSeen;
     private String lastAckKey;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean statusSnapshotSeen;
+    private boolean lastKnownCarOn;
+    private long lastEsp32SeenAtMs;
+    private final Runnable staleCheckRunnable = new Runnable() {
+        @Override
+        public void run() {
+            emitCurrentCloudState();
+            if (started) handler.postDelayed(this, STALE_CHECK_INTERVAL_MS);
+        }
+    };
 
     public CloudConnectionManager(Context context, Listener listener) {
         this.listener = listener;
@@ -83,6 +99,9 @@ public class CloudConnectionManager {
         telemetryListener = null;
         ackInitialSnapshotSeen = false;
         lastAckKey = null;
+        statusSnapshotSeen = false;
+        lastEsp32SeenAtMs = 0;
+        handler.removeCallbacks(staleCheckRunnable);
         started = false;
     }
 
@@ -114,17 +133,21 @@ public class CloudConnectionManager {
             @Override
             public void onDataChange(DataSnapshot snapshot) {
                 if (!snapshot.exists()) {
+                    statusSnapshotSeen = false;
+                    lastEsp32SeenAtMs = 0;
                     emit("cloud connected, waiting for ESP32");
                     return;
                 }
-                Boolean online = snapshot.child("online").getValue(Boolean.class);
                 Boolean carOn = snapshot.child("carOn").getValue(Boolean.class);
-                String state = Boolean.TRUE.equals(online) ? "ESP32 online" : "ESP32 offline";
                 if (carOn != null) {
+                    lastKnownCarOn = carOn;
                     listener.onVehiclePowerState(carOn);
-                    state += carOn ? ", car on" : ", car off";
                 }
-                emit("cloud connected: " + state);
+                long lastSeenAt = getLongValue(snapshot.child("lastSeenAt"));
+                lastEsp32SeenAtMs = lastSeenAt > 0 ? lastSeenAt : System.currentTimeMillis();
+                statusSnapshotSeen = true;
+                if (isEsp32Online()) listener.onCloudSignalReceived();
+                emitCurrentCloudState();
             }
 
             @Override
@@ -161,6 +184,7 @@ public class CloudConnectionManager {
                 lastAckKey = key;
                 String status = latest.child("status").getValue(String.class);
                 String message = latest.child("message").getValue(String.class);
+                listener.onCloudSignalReceived();
                 if (status != null) emit("command " + status + (message == null ? "" : ": " + message));
                 latest.getRef().removeValue()
                         .addOnFailureListener(e -> Log.e(TAG, "Command ack delete failed", e));
@@ -177,7 +201,10 @@ public class CloudConnectionManager {
             public void onDataChange(DataSnapshot snapshot) {
                 if (!snapshot.exists()) return;
                 String payload = telemetrySnapshotToPayload(snapshot);
-                if (!payload.isEmpty()) listener.onTelemetry("TELEMETRY:" + payload);
+                if (!payload.isEmpty()) {
+                    listener.onCloudSignalReceived();
+                    listener.onTelemetry("TELEMETRY:" + payload);
+                }
             }
 
             @Override
@@ -189,6 +216,24 @@ public class CloudConnectionManager {
         statusRef.addValueEventListener(statusListener);
         ackRef.addValueEventListener(ackListener);
         telemetryRef.addValueEventListener(telemetryListener);
+        handler.removeCallbacks(staleCheckRunnable);
+        handler.postDelayed(staleCheckRunnable, STALE_CHECK_INTERVAL_MS);
+    }
+
+    private void emitCurrentCloudState() {
+        if (!statusSnapshotSeen) {
+            emit("cloud connected, waiting for ESP32");
+            return;
+        }
+        boolean online = isEsp32Online();
+        String state = online ? "ESP32 online" : "ESP32 offline";
+        state += lastKnownCarOn ? ", car on" : ", car off";
+        emit("cloud connected: " + state);
+    }
+
+    private boolean isEsp32Online() {
+        return lastEsp32SeenAtMs > 0
+                && System.currentTimeMillis() - lastEsp32SeenAtMs <= ESP32_HEARTBEAT_TIMEOUT_MS;
     }
 
     public void requestTelemetryWindow() {

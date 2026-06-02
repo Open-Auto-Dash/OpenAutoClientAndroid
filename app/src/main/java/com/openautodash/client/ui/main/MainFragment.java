@@ -21,6 +21,7 @@ import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.ImageButton;
@@ -48,7 +49,9 @@ public class MainFragment extends Fragment {
     private ImageButton settingsIcon;
     private ClientPairingManager pairingManager;
 
-    private TextView testText;
+    private ImageView bluetoothStatusIcon;
+    private ImageView cloudStatusIcon;
+    private ImageView ignitionIcon;
     private TextView speedText;
     private TextView outsideTempText;
 
@@ -94,13 +97,12 @@ public class MainFragment extends Fragment {
         buttonIgnition = view.findViewById(R.id.b_main_ignition);
         settingsIcon = requireActivity().findViewById(R.id.ib_settings);
 
-        testText = view.findViewById(R.id.tv_main_test);
+        bluetoothStatusIcon = view.findViewById(R.id.iv_main_bluetooth_status);
+        cloudStatusIcon = view.findViewById(R.id.iv_main_cloud_status);
+        ignitionIcon = view.findViewById(R.id.iv_main_ignition);
         speedText = view.findViewById(R.id.tv_main_speed);
         outsideTempText = view.findViewById(R.id.tv_main_out_temp);
-        testText.setText(requireContext()
-                .getSharedPreferences(ForegroundService.STATUS_PREFS, Context.MODE_PRIVATE)
-                .getString(ForegroundService.KEY_LAST_STATUS, "Checking connection..."));
-        mViewModel.updateConnectionStatus(testText.getText().toString());
+        loadStoredConnectionState();
 
         LocalBroadcastManager.getInstance(getContext()).registerReceiver(receiver, new IntentFilter("MyServiceData"));
         requestCurrentServiceStatus();
@@ -110,12 +112,19 @@ public class MainFragment extends Fragment {
         return view;
     }
 
+    @Override
+    public void onResume() {
+        super.onResume();
+        attachSettingsClickListener();
+    }
+
     private BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
             if ("MyServiceData".equals(intent.getAction())) {
                 String data = intent.getStringExtra("data");
                 String telemetry = intent.getStringExtra("telemetry");
+                updateConnectionStateFromIntent(intent);
                 if (data != null) {
                     Log.d(TAG, "Received status: " + data);
                     mViewModel.updateConnectionStatus(data);
@@ -129,11 +138,62 @@ public class MainFragment extends Fragment {
     };
 
     private void observeViewModel() {
-        mViewModel.getConnectionStatus().observe(getViewLifecycleOwner(), status -> testText.setText(status));
+        mViewModel.getConnectionState().observe(getViewLifecycleOwner(), this::renderConnectionState);
         mViewModel.getTelemetry().observe(getViewLifecycleOwner(), telemetry -> {
             speedText.setText(telemetry.speedDisplay());
             outsideTempText.setText(telemetry.outsideTempDisplay());
         });
+    }
+
+    private void loadStoredConnectionState() {
+        Context context = requireContext();
+        mViewModel.updateConnectionState(
+                context.getSharedPreferences(ForegroundService.STATUS_PREFS, Context.MODE_PRIVATE)
+                        .getBoolean(ForegroundService.KEY_BLE_CONNECTED, false),
+                context.getSharedPreferences(ForegroundService.STATUS_PREFS, Context.MODE_PRIVATE)
+                        .getBoolean(ForegroundService.KEY_BLE_AUTHENTICATED, false),
+                false,
+                false,
+                false,
+                context.getSharedPreferences(ForegroundService.STATUS_PREFS, Context.MODE_PRIVATE)
+                        .getBoolean(ForegroundService.KEY_CAR_ON, false)
+        );
+    }
+
+    private void updateConnectionStateFromIntent(Intent intent) {
+        mViewModel.updateConnectionState(
+                intent.getBooleanExtra(ForegroundService.KEY_BLE_CONNECTED, false),
+                intent.getBooleanExtra(ForegroundService.KEY_BLE_AUTHENTICATED, false),
+                intent.getBooleanExtra(ForegroundService.KEY_CLOUD_KNOWN, false),
+                intent.getBooleanExtra(ForegroundService.KEY_CLOUD_CONNECTED, false),
+                intent.getBooleanExtra(ForegroundService.KEY_CLOUD_ONLINE, false),
+                intent.getBooleanExtra(ForegroundService.KEY_CAR_ON, false)
+        );
+    }
+
+    private void renderConnectionState(MainViewModel.ConnectionState state) {
+        if (bluetoothStatusIcon != null) {
+            bluetoothStatusIcon.setImageResource(state.bleAuthenticated
+                    ? R.drawable.ic_bluetooth_authenticated
+                    : R.drawable.ic_bluetooth_connected);
+            bluetoothStatusIcon.setAlpha(state.bleConnected ? 1.0f : 0.28f);
+        }
+        if (cloudStatusIcon != null) {
+            if (!state.cloudKnown) {
+                cloudStatusIcon.setImageResource(R.drawable.ic_cloud_connected);
+                cloudStatusIcon.setAlpha(0.28f);
+            } else {
+                cloudStatusIcon.setImageResource(state.cloudOnline
+                        ? R.drawable.ic_cloud_connected
+                        : R.drawable.ic_cloud_offline);
+                cloudStatusIcon.setAlpha(1.0f);
+            }
+        }
+        if (ignitionIcon != null) {
+            ignitionIcon.setImageResource(state.carOn
+                    ? R.drawable.ic_ignition_on
+                    : R.drawable.ic_ignition_off);
+        }
     }
 
 
@@ -176,9 +236,15 @@ public class MainFragment extends Fragment {
         buttonLock.setOnClickListener(v -> sendVehicleCommand("LOCK"));
         buttonIgnition.setOnClickListener(v -> sendVehicleCommand("POWER_TOGGLE"));
 
-        if (settingsIcon != null) {
-            settingsIcon.setOnClickListener(v -> showVehicleSettingsDialog());
-        }
+        attachSettingsClickListener();
+    }
+
+    private void attachSettingsClickListener() {
+        if (getActivity() == null) return;
+        settingsIcon = requireActivity().findViewById(R.id.ib_settings);
+        if (settingsIcon == null) return;
+        settingsIcon.setOnClickListener(v -> showVehicleSettingsDialog());
+        settingsIcon.bringToFront();
     }
 
     private void sendVehicleCommand(String command) {
